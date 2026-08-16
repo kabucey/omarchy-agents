@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""Send one notification per provider and threshold in a shell session."""
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+STATE_SCHEMA = 3
+
+
+def cache_root():
+  root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "omarchy" / "agent-usage"
+  root.mkdir(parents=True, exist_ok=True)
+  return root
+
+
+def parse_timestamp(value):
+  text = str(value or "")
+  if not text:
+    return None
+  try:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+  except ValueError:
+    return None
+
+
+def reset_text(value):
+  reset_at = parse_timestamp(value)
+  if reset_at is None:
+    return ""
+  remaining = reset_at - time.time()
+  if remaining <= 0:
+    return ""
+  minutes = int(remaining // 60)
+  hours = minutes // 60
+  days = hours // 24
+  if days > 0:
+    return f"{days}d {hours % 24}h"
+  if hours > 0:
+    return f"{hours}h {minutes % 60}m"
+  return f"{max(1, minutes)}m"
+
+
+def read_state(path, session_id):
+  try:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("schemaVersion") == STATE_SCHEMA and payload.get("sessionId") == session_id and isinstance(payload.get("states"), dict):
+      return payload["states"]
+  except (OSError, ValueError, TypeError):
+    pass
+  return {}
+
+
+def write_state(path, session_id, states):
+  fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".limit-notifications.", suffix=".tmp")
+  tmp = Path(tmp_name)
+  try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+      json.dump({"schemaVersion": STATE_SCHEMA, "sessionId": session_id, "states": states}, handle, separators=(",", ":"))
+      handle.write("\n")
+    tmp.replace(path)
+  except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+
+
+def send_notification(provider_name, window_title, threshold, percent, reset_at):
+  omarchy_path = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+  command = Path(omarchy_path) / "bin" / "omarchy-notification-send"
+  if not command.is_file():
+    found = shutil.which("omarchy-notification-send")
+    if not found:
+      return
+    command = Path(found)
+
+  critical = float(threshold) >= 90
+  urgency = "critical" if critical else "normal"
+  prefix = "Critical: " if critical else "Warning: "
+  body = prefix + f"{round(float(percent))}% used ({round(float(threshold))}% threshold)"
+  remaining = reset_text(reset_at)
+  if remaining:
+    body += f" - resets in {remaining}"
+  subprocess.run(
+    [str(command), f"{provider_name} - {window_title}", body, "--app-name", "omarchy.agents", "--urgency", urgency],
+    check=False,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+  )
+
+
+def main():
+  parser = argparse.ArgumentParser()
+  parser.add_argument("session_id")
+  parser.add_argument("provider_id")
+  parser.add_argument("provider_name")
+  parser.add_argument("window_title")
+  parser.add_argument("threshold", type=float)
+  parser.add_argument("percent", type=float)
+  parser.add_argument("reset_at")
+  args = parser.parse_args()
+
+  root = cache_root()
+  state_path = root / "limit-notifications.json"
+  lock_path = root / "limit-notifications.lock"
+  threshold_key = str(round(args.threshold))
+
+  with lock_path.open("a+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    states = read_state(state_path, args.session_id)
+
+    sent = states.get(args.provider_id, [])
+    if not isinstance(sent, list):
+      sent = []
+    if threshold_key in [str(value) for value in sent]:
+      return 0
+
+    send_notification(args.provider_name, args.window_title, args.threshold, args.percent, args.reset_at)
+    sent.append(int(round(args.threshold)))
+    states[args.provider_id] = sorted(set(sent))
+    write_state(state_path, args.session_id, states)
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

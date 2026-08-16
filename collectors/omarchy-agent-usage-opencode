@@ -1,0 +1,731 @@
+#!/usr/bin/python3
+"""Collect OpenCode Zen and Go usage into separate display-ready records.
+
+Local stats come from opencode's own database and are split by provider:
+`opencode-go` becomes the paid Go record and `opencode` becomes the free Zen
+record. The Codex collector keeps the `openai` provider, the Claude collector
+the Anthropic providers, so these records do not overlap with either one.
+Rate limits come only from the OpenCode Go usage endpoint, which reports the
+subscription windows as percentages. The agents panel only ever reads the
+JSON records this prints.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+COLLECTOR_ID = "opencode"
+USAGE_ENDPOINT = "https://opencode.ai/zen/go/v1/usage"
+AUTH_HELP = "Sign in to OpenCode Go in opencode (`/connect`) to restore usage windows."
+REQUEST_TIMEOUT_SECONDS = 8
+
+# Zen free-model limits are a daily per-IP quota (ipRateLimiter): a hit returns
+# 429 FreeUsageLimitError with retry-after = seconds until the next UTC day.
+# The probe reuses those free models so checking the limit costs nothing.
+ZEN_PROBE_ENDPOINT = "https://opencode.ai/zen/v1/chat/completions"
+ZEN_PROBE_MODELS = ["big-pickle", "deepseek-v4-flash-free", "mimo-v2.5-free"]
+ZEN_BLOCK_STATE_SCHEMA = 1
+
+# Recognized limit error types in a Zen API error body. FreeUsageLimitError and
+# RateLimitError come back as HTTP 429; the rest as HTTP 401.
+ZEN_LIMIT_TYPES = (
+  "FreeUsageLimitError",
+  "RateLimitError",
+  "CreditsError",
+  "MonthlyLimitError",
+  "UserLimitError",
+  "BlackUsageLimitError",
+  "GoUsageLimitError",
+)
+
+ZEN_LIMIT_REASONS = {
+  "FreeUsageLimitError": "Daily free-model limit reached",
+  "RateLimitError": "Rate limit reached",
+  "CreditsError": "Insufficient balance",
+  "MonthlyLimitError": "Workspace monthly limit reached",
+  "UserLimitError": "Member monthly limit reached",
+  "BlackUsageLimitError": "Subscription quota reached",
+  "GoUsageLimitError": "Go subscription limit reached",
+}
+
+PROVIDER_TO_RECORD = {
+  "opencode-go": ("opencode-go", "OpenCode Go"),
+  "opencode": ("opencode-zen", "OpenCode Zen"),
+}
+PROVIDER_IDS = tuple(PROVIDER_TO_RECORD)
+
+# A scan this recent is only reused to dedup concurrent collector runs (the
+# update command backgrounds one per agent while the panel refreshes on its
+# own); every periodic widget refresh lands a real rescan, however low
+# refreshIntervalSec is set. --limits-only promises only fresh limits, so it
+# may reuse a scan for up to 15 minutes.
+SCAN_REUSE_SECONDS = 20
+LIMITS_ONLY_REUSE_SECONDS = 900
+
+
+def local_day(value):
+  if value is None:
+    return datetime.now().strftime("%Y-%m-%d")
+  if isinstance(value, (int, float)):
+    if value > 10_000_000_000:
+      value = value / 1000
+    return datetime.fromtimestamp(value).strftime("%Y-%m-%d")
+  text = str(value)
+  try:
+    if text.endswith("Z"):
+      dt = datetime.fromisoformat(text[:-1] + "+00:00")
+    else:
+      dt = datetime.fromisoformat(text)
+    if dt.tzinfo is not None:
+      dt = dt.astimezone()
+    return dt.strftime("%Y-%m-%d")
+  except Exception:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def number(value):
+  try:
+    return int(value or 0)
+  except Exception:
+    return 0
+
+
+def model_name(raw):
+  value = str(raw or "").rstrip("/").split("/")[-1]
+  return value if value else "unknown"
+
+
+def data_dir():
+  return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+
+
+def usage_record_path(agent_id):
+  root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "omarchy" / "agents" / "usage"
+  root.mkdir(parents=True, exist_ok=True)
+  return root / f"{agent_id}.json"
+
+
+def cache_root():
+  root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "omarchy" / "agent-usage"
+  root.mkdir(parents=True, exist_ok=True)
+  return root
+
+
+now = datetime.now()
+today = now.strftime("%Y-%m-%d")
+recent_dates = [(now - timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(6, -1, -1)]
+
+
+def empty_stats():
+  return {
+    "recent": {day: {"date": day, "messageCount": 0} for day in recent_dates},
+    "todayTokensByModel": {},
+    "modelUsage": {},
+    "todaySessions": set(),
+    "activeDays": set(),
+    "todayPrompts": 0,
+    "todayTotalTokens": 0,
+    "totalPrompts": 0,
+    "totalSessions": set(),
+  }
+
+
+def add_usage(stats, day, session_key, model, input_tokens, output_tokens, cache_read, cache_write):
+  total = input_tokens + output_tokens + cache_read + cache_write
+  stats["totalPrompts"] += 1
+  stats["totalSessions"].add(session_key)
+  stats["activeDays"].add(day)
+
+  bucket = stats["modelUsage"].setdefault(model, {
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cacheReadInputTokens": 0,
+    "cacheCreationInputTokens": 0,
+  })
+  bucket["inputTokens"] += input_tokens
+  bucket["outputTokens"] += output_tokens
+  bucket["cacheReadInputTokens"] += cache_read
+  bucket["cacheCreationInputTokens"] += cache_write
+
+  if day in stats["recent"]:
+    stats["recent"][day]["messageCount"] += total
+
+  if day == today:
+    stats["todayPrompts"] += 1
+    stats["todaySessions"].add(session_key)
+    stats["todayTotalTokens"] += total
+    stats["todayTokensByModel"][model] = stats["todayTokensByModel"].get(model, 0) + total
+
+
+def scan_opencode_db():
+  """Aggregate opencode sessions separately for each OpenCode provider.
+
+  Read-only: opencode may be writing right now. Returns whether the scan ran
+  to completion: a scan cut short by a database error still contributes what
+  it read, but must not be cached as if it were the whole story.
+  """
+  db = data_dir() / "opencode" / "opencode.db"
+  if not db.is_file():
+    return {provider_id: local_stats(empty_stats()) for provider_id in PROVIDER_IDS}, True
+  try:
+    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+  except sqlite3.Error:
+    return {}, False
+  try:
+    conn.execute("PRAGMA query_only = ON")
+    # Same shape as the Codex collector's opencode scan: the json_extract
+    # conditions are the authority for the rows that reach them (role ==
+    # "assistant" and providerID in the OpenCode provider set), the LIKE
+    # gates skip rows whose JSON cannot contain the key/value pairs without
+    # parsing tens-of-MB blobs, and json_valid guards the parse itself.
+    stats_by_provider = {provider_id: empty_stats() for provider_id in PROVIDER_IDS}
+    for session_id, raw in conn.execute(
+      "SELECT session_id, data FROM message"
+      " WHERE data LIKE '%\"role\"%:%\"assistant\"%'"
+      " AND data LIKE '%\"providerID\"%'"
+      " AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant'"
+      " AND CASE WHEN json_valid(data) THEN json_extract(data, '$.providerID') END"
+      " IN ('" + "','".join(PROVIDER_IDS) + "')"
+    ):
+      try:
+        entry = json.loads(raw)
+        if not isinstance(entry, dict) or entry.get("role") != "assistant":
+          continue
+        provider_id = str(entry.get("providerID") or "")
+        if provider_id not in PROVIDER_IDS:
+          continue
+        tokens = entry.get("tokens") or {}
+        cache = tokens.get("cache") or {}
+        input_tokens = number(tokens.get("input"))
+        output_tokens = number(tokens.get("output")) + number(tokens.get("reasoning"))
+        cache_read = number(cache.get("read"))
+        cache_write = number(cache.get("write"))
+        if not (input_tokens or output_tokens or cache_read or cache_write):
+          continue
+        day = local_day((entry.get("time") or {}).get("created"))
+        model = model_name(str(entry.get("modelID") or ""))
+      except Exception:
+        continue
+      add_usage(stats_by_provider[provider_id], day, "opencode:" + str(session_id), model, input_tokens, output_tokens, cache_read, cache_write)
+  except sqlite3.Error:
+    return {}, False
+  finally:
+    conn.close()
+  return {provider_id: local_stats(stats) for provider_id, stats in stats_by_provider.items()}, True
+
+
+def local_stats(stats):
+  """Snapshot one provider's aggregated local usage into a record."""
+  return {
+    "todayPrompts": stats["todayPrompts"],
+    "todaySessions": len(stats["todaySessions"]),
+    "todayTotalTokens": stats["todayTotalTokens"],
+    "todayTokensByModel": stats["todayTokensByModel"],
+    "recentDays": [stats["recent"][day] for day in recent_dates],
+    "totalPrompts": stats["totalPrompts"],
+    "totalSessions": len(stats["totalSessions"]),
+    "activeDays": len(stats["activeDays"]),
+    "activeDates": sorted(stats["activeDays"]),
+    "modelUsage": stats["modelUsage"],
+  }
+
+
+def run_local_scans():
+  return scan_opencode_db()
+
+
+def scan_cache_paths():
+  db = data_dir() / "opencode" / "opencode.db"
+  digest = hashlib.sha1((str(Path.home()) + "\n" + str(db)).encode("utf-8")).hexdigest()[:16]
+  root = cache_root()
+  return root / f"opencode-scan-{digest}.json", root / f"opencode-scan-{digest}.lock"
+
+
+def read_fresh_json(path, max_age_seconds):
+  if max_age_seconds <= 0 or not path.exists():
+    return None
+  try:
+    age = time.time() - path.stat().st_mtime
+    if 0 <= age <= max_age_seconds:
+      return json.loads(path.read_text(encoding="utf-8"))
+  except Exception:
+    return None
+  return None
+
+
+def write_json(path, payload):
+  handle_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+  tmp = Path(tmp_name)
+  try:
+    with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+      handle.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    tmp.chmod(0o644)
+    tmp.replace(path)
+  except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+
+
+def write_usage_record(agent_id, record):
+  path = usage_record_path(agent_id)
+  handle_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{agent_id}.", suffix=".tmp")
+  tmp = Path(tmp_name)
+  try:
+    os.fchmod(handle_fd, 0o600)
+    with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+      handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    tmp.replace(path)
+  except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+
+
+def remove_usage_record(agent_id):
+  try:
+    usage_record_path(agent_id).unlink()
+  except FileNotFoundError:
+    pass
+  except OSError as exc:
+    print(f"{COLLECTOR_ID}: could not remove stale {agent_id} record ({exc})", file=sys.stderr)
+
+
+def read_cached_stats(cache_file, max_age_seconds):
+  cached = read_fresh_json(cache_file, max_age_seconds)
+  if not isinstance(cached, dict) or cached.get("schemaVersion") != 2:
+    return None
+  if cached.get("scanDate") != today:
+    return None
+  stats = cached.get("stats")
+  if not isinstance(stats, dict):
+    return None
+  for provider_id in PROVIDER_IDS:
+    provider_stats = stats.get(provider_id)
+    if not isinstance(provider_stats, dict):
+      return None
+    if not all(key in provider_stats for key in ("todayPrompts", "todayTotalTokens", "recentDays", "activeDates", "modelUsage")):
+      return None
+  return stats
+
+
+def write_cached_stats(cache_file, stats):
+  try:
+    write_json(cache_file, {"schemaVersion": 2, "scanDate": today, "stats": stats})
+  except Exception as exc:
+    print(f"{COLLECTOR_ID}: could not write usage cache ({exc})", file=sys.stderr)
+
+
+def cached_local_stats(max_age):
+  """Local stats, with the cache as a pure optimization."""
+  try:
+    return _cached_local_stats(max_age)
+  except Exception as exc:
+    print(f"{COLLECTOR_ID}: cache unavailable ({exc}); scanning directly", file=sys.stderr)
+    stats, _ = run_local_scans()
+    return stats
+
+
+def _cached_local_stats(max_age):
+  cache_file, lock_file = scan_cache_paths()
+
+  cached = read_cached_stats(cache_file, max_age)
+  if cached is not None:
+    return cached
+
+  with lock_file.open("w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    cached = read_cached_stats(cache_file, max_age)
+    if cached is not None:
+      return cached
+    stats, complete = run_local_scans()
+    if complete:
+      write_cached_stats(cache_file, stats)
+    return stats
+
+
+def go_api_key():
+  try:
+    auth = json.loads((data_dir() / "opencode" / "auth.json").read_text(encoding="utf-8"))
+  except Exception:
+    return None
+  provider = auth.get("opencode-go") or {}
+  key = provider.get("key") if isinstance(provider, dict) else None
+  return str(key) if key else None
+
+
+WINDOW_LABELS = {
+  "rolling": "5h window",
+  "weekly": "Weekly (7-day)",
+  "monthly": "Monthly",
+}
+
+
+def limit_window(kind, window):
+  if not isinstance(window, dict):
+    return None
+  percent = window.get("percent")
+  if percent is None:
+    return None
+  return {
+    "label": WINDOW_LABELS.get(kind, kind),
+    "percent": float(percent) / 100.0,
+    "resetsAt": str(window.get("resetsAt") or ""),
+  }
+
+
+def fetch_go_usage():
+  result = {"limits": [], "tierLabel": "", "usageStatusText": "", "authHelpText": AUTH_HELP}
+  key = go_api_key()
+  if not key:
+    result["usageStatusText"] = "OpenCode Go unavailable"
+    result["authHelpText"] = AUTH_HELP
+    return result
+
+  request = urllib.request.Request(
+    USAGE_ENDPOINT,
+    headers={"Authorization": "Bearer " + key, "User-Agent": "opencode/1.18.18"},
+  )
+  try:
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+      payload = json.loads(response.read().decode("utf-8", errors="replace"))
+  except Exception as exc:
+    result["usageStatusText"] = "OpenCode Go limits unavailable"
+    result["authHelpText"] = str(exc)
+    result["retryAdvised"] = True
+    return result
+
+  usage = payload.get("usage") or {}
+  for kind in ("rolling", "weekly", "monthly"):
+    entry = limit_window(kind, usage.get(kind))
+    if entry:
+      result["limits"].append(entry)
+  if result["limits"]:
+    result["tierLabel"] = "Go"
+  else:
+    result["usageStatusText"] = "OpenCode Go limits unavailable"
+    result["retryAdvised"] = True
+  return result
+
+
+def zen_api_key():
+  try:
+    auth = json.loads((data_dir() / "opencode" / "auth.json").read_text(encoding="utf-8"))
+  except Exception:
+    return None
+  provider = auth.get("opencode") or {}
+  key = provider.get("key") if isinstance(provider, dict) else None
+  return str(key) if key else None
+
+
+def block_state_path():
+  return cache_root() / "opencode-zen-block.json"
+
+
+def read_block_state():
+  try:
+    payload = json.loads(block_state_path().read_text(encoding="utf-8"))
+    if isinstance(payload, dict) and payload.get("schemaVersion") == ZEN_BLOCK_STATE_SCHEMA:
+      return payload
+  except Exception:
+    pass
+  return {}
+
+
+def write_block_state(state):
+  payload = {"schemaVersion": ZEN_BLOCK_STATE_SCHEMA, "updatedAt": datetime.now(timezone.utc).isoformat()}
+  payload.update(state)
+  try:
+    write_json(block_state_path(), payload)
+  except Exception as exc:
+    print(f"{COLLECTOR_ID}: could not write Zen block state ({exc})", file=sys.stderr)
+
+
+def reason_for_limit(error_type):
+  return ZEN_LIMIT_REASONS.get(str(error_type or ""), "Limit reached")
+
+
+def utc_z(ts):
+  # UTC ISO with a trailing Z, the same shape the Go usage endpoint emits and
+  # the panel already parses for its "resets in" countdowns.
+  return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def next_month_start_iso():
+  year, month = now.year, now.month
+  if month == 12:
+    return datetime(year + 1, 1, 1, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+  return datetime(year, month + 1, 1, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def next_midnight_utc_iso():
+  # The free-model daily quota resets at the next UTC day; Zen's own
+  # retry-after is exactly this many seconds, so it needs no probe.
+  utcnow = datetime.now(timezone.utc)
+  tomorrow = utcnow.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+  return tomorrow.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def parse_message(raw):
+  try:
+    entry = json.loads(raw)
+    return entry if isinstance(entry, dict) else None
+  except Exception:
+    return None
+
+
+def detect_zen_block():
+  """Reactive limit detection from opencode's own records.
+
+  The newest assistant message for the `opencode` provider decides: a message
+  whose error is a recognized Zen limit marks the account blocked until the
+  stored cooldown (retry-after) elapses, unless a later request succeeded. No
+  probe runs here: in normal rhythm the collector never pays for a check.
+  """
+  db = data_dir() / "opencode" / "opencode.db"
+  if not db.is_file():
+    return None
+  try:
+    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+  except sqlite3.Error:
+    return None
+  try:
+    conn.execute("PRAGMA query_only = ON")
+    latest = None
+    for (raw,) in conn.execute(
+      "SELECT data FROM message WHERE data LIKE '%\"providerID\"%'"
+      " AND json_valid(data) AND json_extract(data, '$.role') = 'assistant'"
+      " AND json_extract(data, '$.providerID') = 'opencode'"
+      " ORDER BY json_extract(data, '$.time.created') DESC LIMIT 1"
+    ):
+      latest = parse_message(raw)
+  except sqlite3.Error:
+    return None
+  finally:
+    conn.close()
+
+  if not latest:
+    return None
+  created = number((latest.get("time") or {}).get("created"))
+  if not created:
+    return None
+  created_ts = created / 1000 if created > 10_000_000_000 else created
+  now_ts = time.time()
+
+  err = latest.get("error")
+  if isinstance(err, dict) and err.get("name") == "APIError":
+    data = err.get("data") or {}
+    status = number(data.get("statusCode"))
+    if status not in (401, 429):
+      return None
+    body = " ".join(str(value or "") for value in (data.get("responseBody"), data.get("message")))
+    error_type = next((kind for kind in ZEN_LIMIT_TYPES if kind in body), None)
+    if error_type is None and status != 429:
+      return None
+
+    resets_at = ""
+    headers = data.get("responseHeaders") or {}
+    if isinstance(headers, dict):
+      retry_after = headers.get("retry-after") or headers.get("Retry-After")
+      if retry_after is not None:
+        try:
+          resets_at = utc_z(created_ts + float(retry_after))
+        except Exception:
+          resets_at = ""
+    if not resets_at and error_type in ("MonthlyLimitError", "UserLimitError"):
+      resets_at = next_month_start_iso()
+    if resets_at:
+      try:
+        reset_ts = datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
+      except Exception:
+        reset_ts = 0
+      # Cooldown elapsed with no newer activity: assume recovered; the next
+      # real failure re-arms the block.
+      if reset_ts and now_ts >= reset_ts:
+        return None
+
+    return {
+      "reason": reason_for_limit(error_type),
+      "errorType": error_type or "RateLimitError",
+      "resetsAt": resets_at,
+      "created": created_ts,
+    }
+
+  # Empty-failure signature: opencode records the free-model quota being hit
+  # as an assistant message with zero tokens, no finish, and no error. The
+  # cooldown is unknown until the blocked-cadence probe fetches retry-after.
+  if not err:
+    tokens = latest.get("tokens") or {}
+    cache = tokens.get("cache") or {}
+    total = (
+      number(tokens.get("input"))
+      + number(tokens.get("output"))
+      + number(tokens.get("reasoning"))
+      + number(cache.get("read"))
+      + number(cache.get("write"))
+    )
+    completed = number((latest.get("time") or {}).get("completed"))
+    if total == 0 and completed and not latest.get("finish"):
+      return {
+        "reason": "Daily free-model limit reached",
+        "errorType": "FreeUsageLimitError",
+        "resetsAt": next_midnight_utc_iso(),
+        "created": created_ts,
+      }
+  return None
+
+
+def probe_zen_free():
+  """One free-model token request to learn whether Zen is still limited.
+
+  Free models skip balance checks, so this reports the free daily quota the
+  user actually hits. A 429 carries retry-after (seconds until the next UTC
+  day); a 200 means the limit has cleared.
+  """
+  key = zen_api_key()
+  if not key:
+    return {"ok": False, "error": "no OpenCode Zen key"}
+  for model in ZEN_PROBE_MODELS:
+    payload = json.dumps({
+      "model": model,
+      "messages": [{"role": "user", "content": "ping"}],
+      "max_tokens": 1,
+      "stream": False,
+    }).encode("utf-8")
+    request = urllib.request.Request(
+      ZEN_PROBE_ENDPOINT,
+      data=payload,
+      method="POST",
+      headers={
+        "Authorization": "Bearer " + key,
+        "Content-Type": "application/json",
+        "User-Agent": "opencode/1.18.18",
+      },
+    )
+    try:
+      with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS):
+        return {"ok": True}
+    except urllib.error.HTTPError as exc:
+      body = exc.read().decode("utf-8", errors="replace")
+      headers = {name.lower(): value for name, value in (exc.headers or {}).items()}
+      error_type = None
+      try:
+        parsed = json.loads(body)
+        error_type = (parsed.get("error") or {}).get("type")
+      except Exception:
+        pass
+      if exc.code == 429:
+        retry_after = headers.get("retry-after")
+        try:
+          retry = float(retry_after) if retry_after else None
+        except Exception:
+          retry = None
+        return {"ok": False, "limited": True, "retryAfter": retry, "errorType": error_type or "RateLimitError"}
+      if exc.code == 401:
+        if error_type in ZEN_LIMIT_TYPES:
+          return {"ok": False, "limited": True, "retryAfter": None, "errorType": error_type}
+        # Model disabled, trial ended, or model not supported: move to the next
+        # free model before deciding anything.
+        if error_type == "ModelError":
+          continue
+        return {"ok": False, "error": f"auth error {exc.code}: {str(error_type or body)[:120]}"}
+      if exc.code in (400, 404):
+        continue
+      return {"ok": False, "error": f"HTTP {exc.code}"}
+    except Exception as exc:
+      return {"ok": False, "error": str(exc)}
+  return {"ok": False, "error": "free models unavailable"}
+
+
+def zen_block_status():
+  """Resolve the OpenCode Zen blocked state into a record-ready object.
+
+  The block is detected from opencode's own records — a recorded limit error,
+  or the empty-response signature the free-model quota leaves behind. Normal
+  rhythm never probes. While a block is active, each run probes once with a
+  free model to confirm recovery and read the live Retry-After the error
+  carries, so the countdown stays honest.
+  """
+  state = read_block_state()
+  confirmed_at = number(state.get("confirmedAt"))
+  block = detect_zen_block()
+
+  if block is None or block["created"] <= confirmed_at:
+    # An older error that a probe already confirmed cleared stays silent.
+    return {"active": False, "reason": "", "resetsAt": ""}
+
+  resets_at = block["resetsAt"]
+  probe = probe_zen_free()
+  if probe.get("ok"):
+    write_block_state({"blocked": False, "confirmedAt": time.time()})
+    return {"active": False, "reason": "", "resetsAt": ""}
+  if probe.get("limited"):
+    retry = probe.get("retryAfter")
+    if retry:
+      resets_at = utc_z(time.time() + retry)
+    block = {
+      "reason": reason_for_limit(probe.get("errorType")),
+      "resetsAt": resets_at,
+    }
+
+  write_block_state({"blocked": True, "resetsAt": resets_at})
+  return {
+    "active": True,
+    "reason": block.get("reason") or "Limit reached",
+    "resetsAt": resets_at,
+  }
+
+
+def main():
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--force", action="store_true")
+  parser.add_argument("--limits-only", action="store_true")
+  args = parser.parse_args()
+
+  max_age = 0 if args.force else (LIMITS_ONLY_REUSE_SECONDS if args.limits_only else SCAN_REUSE_SECONDS)
+  stats_by_provider = cached_local_stats(max_age)
+  go_usage = fetch_go_usage()
+
+  # Remove the old aggregate record so its mixed Zen + Go model totals cannot
+  # remain as a third, stale tab after the split.
+  remove_usage_record("opencode")
+
+  for provider_id, (record_id, record_name) in PROVIDER_TO_RECORD.items():
+    record = {
+      "schemaVersion": 1,
+      "id": record_id,
+      "name": record_name,
+      "updatedAt": datetime.now(timezone.utc).isoformat(),
+      "ready": True,
+      "hasLocalStats": True,
+    }
+    record.update(stats_by_provider.get(provider_id, local_stats(empty_stats())))
+    if provider_id == "opencode-go":
+      record.update(go_usage)
+    else:
+      record.update({"limits": [], "tierLabel": ""})
+      block = zen_block_status()
+      record["blocked"] = block
+      if block.get("active"):
+        record["usageStatusText"] = "Limited"
+        record["authHelpText"] = block.get("reason") or "OpenCode Zen limit reached"
+      else:
+        record["usageStatusText"] = ""
+        record["authHelpText"] = ""
+    try:
+      write_usage_record(record_id, record)
+    except Exception as exc:
+      print(f"{COLLECTOR_ID}: could not write {record_id} usage record ({exc})", file=sys.stderr)
+    print(json.dumps(record, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+  main()
