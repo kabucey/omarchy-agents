@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "tomv.agents",
   "name": "My Agents",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "OverStyleFR",
   "license": "MIT",
   "description": "Claude Code, Codex, Fireworks, and separate OpenCode Zen/Go usage, limits, and pace in a native Omarchy bar panel.",
@@ -58,7 +58,10 @@
       "syncMode": "Off",
       "syncDir": "",
       "syncFileName": "",
-      "syncDeviceId": ""
+      "syncDeviceId": "",
+      "modelDisplayMax": 6,
+      "modelDisplayMinTokens": 0,
+      "modelDisplayCost": "hybrid"
     },
     "schema": [
       {
@@ -133,6 +136,38 @@
         "type": "boolean",
         "label": "Notify OpenCode Zen",
         "defaultValue": true
+      },
+      {
+        "key": "modelDisplayMax",
+        "type": "integer",
+        "label": "Models shown",
+        "description": "Maximum number of models in the 'Tokens by model' list.",
+        "min": 1,
+        "max": 20,
+        "step": 1,
+        "defaultValue": 6
+      },
+      {
+        "key": "modelDisplayMinTokens",
+        "type": "integer",
+        "label": "Minimum tokens per model",
+        "description": "Models with fewer total tokens than this are hidden from the list.",
+        "min": 0,
+        "max": 10000000,
+        "step": 1000,
+        "defaultValue": 0
+      },
+      {
+        "key": "modelDisplayCost",
+        "type": "enum",
+        "label": "Show model cost",
+        "description": "Hybrid shows tokens with estimated cost in parentheses when available.",
+        "options": [
+          "tokens",
+          "hybrid",
+          "cost"
+        ],
+        "defaultValue": "hybrid"
       },
       {
         "key": "syncMode",

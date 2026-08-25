@@ -128,19 +128,23 @@ recent_dates = [(now - timedelta(days=offset)).strftime("%Y-%m-%d") for offset i
 
 def empty_stats():
   return {
-    "recent": {day: {"date": day, "messageCount": 0} for day in recent_dates},
+    "recent": {day: {"date": day, "messageCount": 0, "cost": 0.0} for day in recent_dates},
     "todayTokensByModel": {},
+    "todayCostByModel": {},
     "modelUsage": {},
+    "modelCost": {},
     "todaySessions": set(),
     "activeDays": set(),
     "todayPrompts": 0,
     "todayTotalTokens": 0,
+    "todayTotalCost": 0.0,
     "totalPrompts": 0,
     "totalSessions": set(),
+    "totalCost": 0.0,
   }
 
 
-def add_usage(stats, day, session_key, model, input_tokens, output_tokens, cache_read, cache_write):
+def add_usage(stats, day, session_key, model, input_tokens, output_tokens, cache_read, cache_write, cost=0.0):
   total = input_tokens + output_tokens + cache_read + cache_write
   stats["totalPrompts"] += 1
   stats["totalSessions"].add(session_key)
@@ -157,14 +161,20 @@ def add_usage(stats, day, session_key, model, input_tokens, output_tokens, cache
   bucket["cacheReadInputTokens"] += cache_read
   bucket["cacheCreationInputTokens"] += cache_write
 
+  stats["modelCost"][model] = stats["modelCost"].get(model, 0.0) + cost
+  stats["totalCost"] += cost
+
   if day in stats["recent"]:
     stats["recent"][day]["messageCount"] += total
+    stats["recent"][day]["cost"] += cost
 
   if day == today:
     stats["todayPrompts"] += 1
     stats["todaySessions"].add(session_key)
     stats["todayTotalTokens"] += total
+    stats["todayTotalCost"] += cost
     stats["todayTokensByModel"][model] = stats["todayTokensByModel"].get(model, 0) + total
+    stats["todayCostByModel"][model] = stats["todayCostByModel"].get(model, 0.0) + cost
 
 
 def scan_opencode_db():
@@ -212,11 +222,12 @@ def scan_opencode_db():
         cache_write = number(cache.get("write"))
         if not (input_tokens or output_tokens or cache_read or cache_write):
           continue
+        cost = max(0.0, float(entry.get("cost") or 0.0))
         day = local_day((entry.get("time") or {}).get("created"))
         model = model_name(str(entry.get("modelID") or ""))
       except Exception:
         continue
-      add_usage(stats_by_provider[provider_id], day, "opencode:" + str(session_id), model, input_tokens, output_tokens, cache_read, cache_write)
+      add_usage(stats_by_provider[provider_id], day, "opencode:" + str(session_id), model, input_tokens, output_tokens, cache_read, cache_write, cost)
   except sqlite3.Error:
     return {}, False
   finally:
@@ -231,12 +242,16 @@ def local_stats(stats):
     "todaySessions": len(stats["todaySessions"]),
     "todayTotalTokens": stats["todayTotalTokens"],
     "todayTokensByModel": stats["todayTokensByModel"],
-    "recentDays": [stats["recent"][day] for day in recent_dates],
+    "todayTotalCost": round(stats["todayTotalCost"], 6),
+    "todayCostByModel": {k: round(v, 6) for k, v in stats["todayCostByModel"].items()},
+    "recentDays": [{"date": day, "messageCount": stats["recent"][day]["messageCount"], "cost": round(stats["recent"][day]["cost"], 6)} for day in recent_dates],
     "totalPrompts": stats["totalPrompts"],
     "totalSessions": len(stats["totalSessions"]),
     "activeDays": len(stats["activeDays"]),
     "activeDates": sorted(stats["activeDays"]),
     "modelUsage": stats["modelUsage"],
+    "modelCost": {k: round(v, 6) for k, v in stats["modelCost"].items()},
+    "totalCost": round(stats["totalCost"], 6),
   }
 
 
@@ -312,7 +327,7 @@ def read_cached_stats(cache_file, max_age_seconds):
     provider_stats = stats.get(provider_id)
     if not isinstance(provider_stats, dict):
       return None
-    if not all(key in provider_stats for key in ("todayPrompts", "todayTotalTokens", "recentDays", "activeDates", "modelUsage")):
+    if not all(key in provider_stats for key in ("todayPrompts", "todayTotalTokens", "recentDays", "activeDates", "modelUsage", "modelCost", "todayTotalCost", "totalCost")):
       return None
   return stats
 

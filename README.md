@@ -19,12 +19,19 @@ the per-record file watcher.
 - **Balance** — prepaid agents report a credit ledger instead of limits:
   remaining credit, a fuel-gauge meter that drains toward empty, and
   funded-versus-spent detail.
-- **Tokens by day** — one row per day for the last week: day, bar, tokens, with today
-  bolded at the bottom. Hover today for its prompt and session count.
-- **Tokens by model** — tokens per model with the bar behind each row scaled
-  to the heaviest model,
+- **Tokens by day** — one row per day for the last week: day, bar, tokens (and
+  optionally cost), with today bolded at the bottom. Hover a row for its
+  prompt/session count and cost.
+- **Tokens by model** — tokens per model (and optionally cost) with the bar behind
+  each row scaled to the heaviest model,
   the same way the weekly chart scales to its busiest day. Hover for the
-  input / output / cache split.
+  input / output / cache split and cost.
+
+Both the **Tokens by day** and **Tokens by model** sections obey the
+`modelDisplayCost` setting: `tokens` shows only token counts, `hybrid` shows
+`tokens (cost)`, and `cost` shows the dollar amount only. Cost data is read
+from the OpenCode collector; Claude, Codex, and Fireworks fall back to tokens
+because their system collectors do not expose per-request pricing.
 
 A subscription appears only when it is enabled in settings and has actually
 recorded usage — on this machine or on a synced one. With one such agent
@@ -155,6 +162,9 @@ top-level keys can be set with
 | `notifyCriticalPercent` | `95` | Final notification threshold |
 | `notifyClaude`, `notifyCodex`, `notifyFireworks` | `true` | Enable notifications for the corresponding provider |
 | `notifyOpenCodeGo`, `notifyOpenCodeZen` | `true` | Enable notifications for the corresponding provider |
+| `modelDisplayMax` | `6` | Maximum number of models shown in the model breakdown |
+| `modelDisplayMinTokens` | `0` | Hide models whose total token count is below this threshold |
+| `modelDisplayCost` | `"hybrid"` | `tokens`, `hybrid` (tokens + cost), or `cost` (cost only). Cost is read from the OpenCode collector for models and daily rows when available; other agents fall back to tokens. |
 | `syncMode` | `"Off"` | `"On"` writes this machine's snapshot and merges the others |
 | `syncDir` | `""` | A folder synced by Syncthing, Dropbox, rsync, … |
 | `syncFileName` | `<hostname>.json` | This machine's snapshot file |

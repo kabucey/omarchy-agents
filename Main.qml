@@ -142,7 +142,7 @@ Item {
       String(provider.providerName || provider.providerId || "Agent"),
       String(window.title || "Limit"),
       String(Math.round(threshold)),
-      String(Math.round(Number(window.percent) * 100)),
+      String((Number(window.percent) * 100).toFixed(2).replace(/\\.?0+$/, "") + "%"),
       String(window.resetAt || "")
     ])
   }
@@ -422,12 +422,16 @@ Item {
       todayPrompts: synced ? numberValue(stats.todayPrompts) : numberValue(record.todayPrompts),
       todaySessions: synced ? numberValue(stats.todaySessions) : numberValue(record.todaySessions),
       todayTotalTokens: synced ? numberValue(stats.todayTotalTokens) : numberValue(record.todayTotalTokens),
+      todayTotalCost: synced ? costValue(stats.todayTotalCost) : costValue(record.todayTotalCost),
       todayTokensByModel: synced ? (stats.todayTokensByModel || ({})) : (record.todayTokensByModel || ({})),
+      todayCostByModel: synced ? (stats.todayCostByModel || ({})) : (record.todayCostByModel || ({})),
       recentDays: synced ? (stats.recentDays || []) : (record.recentDays || []),
       totalPrompts: synced ? numberValue(stats.totalPrompts) : numberValue(record.totalPrompts),
       totalSessions: synced ? numberValue(stats.totalSessions) : numberValue(record.totalSessions),
       activeDays: synced ? numberValue(stats.activeDays) : numberValue(record.activeDays),
       modelUsage: synced ? (stats.modelUsage || ({})) : (record.modelUsage || ({})),
+      modelCost: synced ? (stats.modelCost || ({})) : (record.modelCost || ({})),
+      totalCost: synced ? costValue(stats.totalCost) : costValue(record.totalCost),
       hasLocalStats: synced ? (stats.hasLocalStats !== false) : (record.hasLocalStats !== false),
       hasPromptStats: synced ? (stats.hasPromptStats !== false) : (record.hasPromptStats !== false),
 
@@ -675,6 +679,11 @@ Item {
     return isFinite(n) ? Math.round(n) : 0
   }
 
+  function costValue(value) {
+    var n = Number(value || 0)
+    return isFinite(n) ? n : 0
+  }
+
   function dateString(date) {
     var y = date.getFullYear()
     var m = String(date.getMonth() + 1).padStart(2, "0")
@@ -701,7 +710,11 @@ Item {
   // every synced device, so the widest value wins — summing them would
   // double every token per machine.
   function combineNumber(additive, current, value) {
-    return additive ? numberValue(current) + numberValue(value) : Math.max(numberValue(current), numberValue(value))
+    var a = Number(current || 0)
+    var b = Number(value || 0)
+    if (!isFinite(a)) a = 0
+    if (!isFinite(b)) b = 0
+    return additive ? a + b : Math.max(a, b)
   }
 
   function combineObjectNumbers(additive, target, source) {
@@ -727,13 +740,17 @@ Item {
         todayPrompts: 0,
         todaySessions: 0,
         todayTotalTokens: 0,
+        todayTotalCost: 0,
         todayTokensByModel: ({}),
+        todayCostByModel: ({}),
         recentByDay: recentByDay,
         totalPrompts: 0,
         totalSessions: 0,
         activeDays: 0,
         activeDates: ({}),
         modelUsage: ({}),
+        modelCost: ({}),
+        totalCost: 0,
         devices: ({})
       }
       return providers[id]
@@ -758,8 +775,10 @@ Item {
         acc.todayPrompts = combineNumber(additive, acc.todayPrompts, stats.todayPrompts)
         acc.todaySessions = combineNumber(additive, acc.todaySessions, stats.todaySessions)
         acc.todayTotalTokens = combineNumber(additive, acc.todayTotalTokens, stats.todayTotalTokens)
+        acc.todayTotalCost = combineNumber(additive, acc.todayTotalCost, stats.todayTotalCost)
         acc.totalPrompts = combineNumber(additive, acc.totalPrompts, stats.totalPrompts)
         acc.totalSessions = combineNumber(additive, acc.totalSessions, stats.totalSessions)
+        acc.totalCost = combineNumber(additive, acc.totalCost, stats.totalCost)
         // Active days overlap between machines, so union the dates rather than
         // summing counts. Snapshots written before activeDates existed only
         // carry a count; the widest one stands in for them.
@@ -767,6 +786,8 @@ Item {
         for (var ad = 0; ad < activeDates.length; ad++) acc.activeDates[String(activeDates[ad])] = true
         acc.activeDays = Math.max(acc.activeDays, numberValue(stats.activeDays))
         combineObjectNumbers(additive, acc.todayTokensByModel, stats.todayTokensByModel || {})
+        combineObjectNumbers(additive, acc.todayCostByModel, stats.todayCostByModel || {})
+        combineObjectNumbers(additive, acc.modelCost, stats.modelCost || {})
 
         var recent = Array.isArray(stats.recentDays) ? stats.recentDays : []
         for (var r = 0; r < recent.length; r++) {
@@ -800,12 +821,16 @@ Item {
         todayPrompts: acc.todayPrompts,
         todaySessions: acc.todaySessions,
         todayTotalTokens: acc.todayTotalTokens,
+        todayTotalCost: acc.todayTotalCost,
         todayTokensByModel: acc.todayTokensByModel,
+        todayCostByModel: acc.todayCostByModel,
         recentDays: recentDays,
         totalPrompts: acc.totalPrompts,
         totalSessions: acc.totalSessions,
         activeDays: Math.max(acc.activeDays, Object.keys(acc.activeDates).length),
         modelUsage: acc.modelUsage,
+        modelCost: acc.modelCost,
+        totalCost: acc.totalCost,
         deviceCount: providerDevices.length,
         devices: providerDevices
       }
@@ -834,13 +859,17 @@ Item {
       todayPrompts: numberValue(record.todayPrompts),
       todaySessions: numberValue(record.todaySessions),
       todayTotalTokens: numberValue(record.todayTotalTokens),
+      todayTotalCost: costValue(record.todayTotalCost),
       todayTokensByModel: cloneValue(record.todayTokensByModel, ({})),
+      todayCostByModel: cloneValue(record.todayCostByModel, ({})),
       recentDays: cloneValue(record.recentDays, []),
       totalPrompts: numberValue(record.totalPrompts),
       totalSessions: numberValue(record.totalSessions),
       activeDays: numberValue(record.activeDays),
       activeDates: cloneValue(record.activeDates, []),
-      modelUsage: cloneValue(record.modelUsage, ({}))
+      modelUsage: cloneValue(record.modelUsage, ({})),
+      modelCost: cloneValue(record.modelCost, ({})),
+      totalCost: costValue(record.totalCost)
     }
   }
 

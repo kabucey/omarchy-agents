@@ -226,6 +226,13 @@ Panel {
     return currencyPrefix(currency) + amount.toFixed(2)
   }
 
+  function formatPercent(value) {
+    var n = Number(value) * 100
+    if (!isFinite(n)) return "—"
+    // Up to 2 decimals, but drop trailing zeros so API integers stay clean.
+    return n.toFixed(2).replace(/\.?0+$/, "") + "%"
+  }
+
   function balanceDetailText(b) {
     if (!b || !(b.funded > 0)) return ""
     var text = formatMoney(b.spent, b.currency) + " spent of " + formatMoney(b.funded, b.currency) + " funded"
@@ -265,6 +272,16 @@ Panel {
     return dayName(date)
   }
 
+  function dayValueText(day, dayCost) {
+    if (!day) return ""
+    var tokens = usage.formatTokenCount(Number(day.messageCount || 0))
+    var cost = root.formatCost(Number(dayCost || 0))
+    var mode = String(root.settingValue("modelDisplayCost", "hybrid")).toLowerCase()
+    if (mode === "cost") return cost || tokens
+    if (mode === "tokens" || cost === "") return tokens
+    return tokens + " (" + cost + ")"
+  }
+
   function dayTooltip(day, today) {
     if (!day) return ""
     var parsed = new Date(String(day.date) + "T00:00:00")
@@ -278,6 +295,8 @@ Panel {
     if (today && provider && provider.hasPromptStats !== false)
       text += " · " + Number(provider.todayPrompts || 0) + " prompts · "
         + Number(provider.todaySessions || 0) + " sessions"
+    if (day && Number(day.cost || 0) > 0)
+      text += " · " + root.formatCost(day.cost)
     return text
   }
 
@@ -290,16 +309,21 @@ Panel {
 
   function modelRows(p) {
     var usageByModel = p ? (p.modelUsage || {}) : {}
+    var costByModel = p ? (p.modelCost || {}) : {}
     var rows = []
+    var minTokens = Math.max(0, root.settingNumber("modelDisplayMinTokens", 0))
     for (var id in usageByModel) {
       var bucket = usageByModel[id] || {}
       var input = Number(bucket.inputTokens || 0)
       var output = Number(bucket.outputTokens || 0)
       var cacheRead = Number(bucket.cacheReadInputTokens || 0)
       var cacheWrite = Number(bucket.cacheCreationInputTokens || 0)
+      var total = input + output + cacheRead + cacheWrite
+      if (total < minTokens) continue
       rows.push({
         name: usage.friendlyModelName(id),
-        total: input + output + cacheRead + cacheWrite,
+        total: total,
+        cost: Number(costByModel[id] || 0),
         input: input,
         output: output,
         cacheRead: cacheRead,
@@ -307,15 +331,34 @@ Panel {
       })
     }
     rows.sort(function(a, b) { return b.total - a.total })
-    return rows.slice(0, 4)
+    var maxRows = Math.max(1, Math.round(root.settingNumber("modelDisplayMax", 6)))
+    return rows.slice(0, maxRows)
+  }
+
+  function formatCost(value) {
+    var amount = Number(value)
+    if (!isFinite(amount) || amount <= 0) return ""
+    return "$" + amount.toFixed(2)
+  }
+
+  function modelValueText(row) {
+    if (!row) return ""
+    var mode = String(root.settingValue("modelDisplayCost", "hybrid")).toLowerCase()
+    var tokens = usage.formatTokenCount(row.total)
+    var cost = root.formatCost(row.cost)
+    if (mode === "cost") return cost || tokens
+    if (mode === "tokens" || cost === "") return tokens
+    return tokens + " (" + cost + ")"
   }
 
   function modelTooltip(row) {
     if (!row) return ""
-    return "In " + usage.formatTokenCount(row.input)
+    var text = "In " + usage.formatTokenCount(row.input)
       + " · out " + usage.formatTokenCount(row.output)
       + " · cache read " + usage.formatTokenCount(row.cacheRead)
       + " · cache write " + usage.formatTokenCount(row.cacheWrite)
+    if (row.cost > 0) text += " · " + root.formatCost(row.cost)
+    return text
   }
 
   // Only speaks up when the numbers cover more than this machine.
@@ -736,6 +779,7 @@ Panel {
 
                 width: usageSection.width
                 day: modelData
+                dayCost: Number(modelData.cost || 0)
                 ratio: Number(modelData.messageCount || 0) / usageSection.peak
                 // By date, not by position: the Claude stats-cache fallback can
                 // hand us a window that stops short of today.
@@ -931,7 +975,7 @@ Panel {
       Text {
         id: limitValue
         text: limitRow.window && limitRow.window.percent >= 0
-          ? Math.round(limitRow.window.percent * 100) + "%"
+          ? root.formatPercent(limitRow.window.percent)
           : "—"
         color: limitRow.alarming ? root.urgent : root.foreground
         font.family: root.fontFamily
@@ -998,6 +1042,7 @@ Panel {
     property var day: null
     property real ratio: 0
     property bool today: false
+    property real dayCost: 0
 
     implicitHeight: Math.max(dayLabel.implicitHeight, dayValue.implicitHeight) + Style.spacing.sm
 
@@ -1040,7 +1085,7 @@ Panel {
 
     Text {
       id: dayValue
-      text: usage.formatTokenCount(dayRow.day ? Number(dayRow.day.messageCount || 0) : 0)
+      text: root.dayValueText(dayRow.day, dayRow.dayCost)
       color: dayRow.today ? root.foreground : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
@@ -1048,7 +1093,8 @@ Panel {
       horizontalAlignment: Text.AlignRight
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(52)
+      // Hybrid cost makes the value wider, so give it more room than the token-only column.
+      width: Style.space(76)
     }
 
     MouseArea {
@@ -1109,7 +1155,7 @@ Panel {
 
     Text {
       id: modelTokens
-      text: modelRow.row ? usage.formatTokenCount(modelRow.row.total) : ""
+      text: modelRow.row ? root.modelValueText(modelRow.row) : ""
       color: root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
