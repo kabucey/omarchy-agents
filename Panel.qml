@@ -19,6 +19,29 @@ Panel {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   readonly property var providers: usage.enabledProviders
+
+  // Group providers by the model they belong to: "claude:work" and
+  // "claude:personal" become one Claude group holding work and personal,
+  // instead of five flat buttons whose labels fight for a fifth of the row.
+  // Selection still keys off the same global provider index the flat list had.
+  readonly property var providerGroups: {
+    var result = []
+    var byKey = ({})
+    for (var i = 0; i < providers.length; i++) {
+      var p = providers[i]
+      var name = String(p.providerName || p.providerId)
+      var sep = name.indexOf(":")
+      var model = sep >= 0 ? name.slice(0, sep) : name
+      var label = sep >= 0 && name.slice(sep + 1) !== "" ? name.slice(sep + 1) : name
+      var key = model.toLowerCase()
+      if (!byKey[key]) {
+        byKey[key] = { model: root.titleCase(model), items: [] }
+        result.push(byKey[key])
+      }
+      byKey[key].items.push({ index: i, providerId: String(p.providerId), label: label })
+    }
+    return result
+  }
   // The selection follows the provider, not the slot it happens to sit in: a
   // provider whose first scan lands while the panel is open would otherwise
   // shift the list underneath you and swap out what you were reading.
@@ -29,6 +52,23 @@ Panel {
     return 0
   }
   readonly property var provider: providers.length > 0 ? providers[providerIndex] : null
+
+  // Which model tab the switch row is showing. Derived from the selected
+  // provider rather than tracked on its own, so keyboard h/l (which walks
+  // the flat provider list) carries the tab along with it automatically.
+  readonly property int selectedGroupIndex: {
+    for (var i = 0; i < providerGroups.length; i++) {
+      var items = providerGroups[i].items
+      for (var j = 0; j < items.length; j++)
+        if (items[j].index === providerIndex) return i
+    }
+    return 0
+  }
+  readonly property var selectedGroup: providerGroups.length > 0 ? providerGroups[selectedGroupIndex] : null
+
+  // The floor a switch-row chip can shrink to before the row gives up on
+  // stretching to fill the width and switches to natural-width + scroll.
+  readonly property real switchChipMinWidth: Style.space(72)
 
   property bool cursorActive: false
   property bool settingsMode: false
@@ -52,6 +92,10 @@ Panel {
   readonly property bool alarming: (!!headline && headline.percent >= 0.9) || balanceAlarming || !!block
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
+  function titleCase(word) {
+    var text = String(word || "").trim()
+    return text === "" ? text : text.charAt(0).toUpperCase() + text.slice(1)
+  }
   function alpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
 
   function selectProvider(index) {
@@ -577,38 +621,133 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          // ---------- Provider switch ----------
-          Row {
+          // ---------- Provider switch: model tabs, profiles beneath ----------
+          //
+          // Two tiers rather than one flat row of grouped columns: a model
+          // with many profiles used to force every other model's chips to
+          // scroll along with it. Here only the selected model's profiles
+          // take a row, so the switch stays compact as models are added —
+          // it grows a tab, not a wider cluster.
+          Column {
             id: providerSwitch
             visible: root.providers.length > 1
             width: parent.width
-            spacing: Style.spacing.md
+            spacing: Style.space(8)
 
-            readonly property real cellWidth: root.providers.length > 0
-              ? (width - spacing * (root.providers.length - 1)) / root.providers.length
-              : 0
+            Flickable {
+              id: modelTabsFlick
+              visible: root.providerGroups.length > 1
+              width: parent.width
+              implicitHeight: modelTabsRow.implicitHeight
+              clip: true
+              contentWidth: modelTabsRow.width
+              contentHeight: modelTabsRow.implicitHeight
+              flickableDirection: Flickable.HorizontalFlick
+              boundsBehavior: Flickable.StopAtBounds
+              interactive: modelTabsRow.width > width
+              ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
 
-            Repeater {
-              model: root.providers
+              Row {
+                id: modelTabsRow
+                spacing: Style.spacing.sm
 
-              Button {
-                required property var modelData
-                required property int index
+                // A couple of narrow chips left-packed in a wide panel reads
+                // as broken layout, not a tab bar. Stretch chips to fill the
+                // row like a segmented control whenever that leaves each one
+                // at least switchChipMinWidth; past that point (many models)
+                // stretching would squeeze labels down to nothing, so fall
+                // back to natural width and let the row scroll instead.
+                readonly property int count: root.providerGroups.length
+                readonly property real stretchWidth: count > 0
+                  ? (modelTabsFlick.width - spacing * (count - 1)) / count
+                  : 0
+                readonly property bool stretch: stretchWidth >= root.switchChipMinWidth
 
-                width: providerSwitch.cellWidth
-                text: modelData.providerName
-                selected: index === root.providerIndex
-                hasCursor: root.cursorActive && index === root.providerIndex
-                bordered: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                verticalPadding: Style.spacing.controlPaddingY
-                onClicked: {
-                  root.cursorActive = true
-                  root.selectProvider(index)
+                Repeater {
+                  model: root.providerGroups
+
+                  ProfileButton {
+                    // Repeater only auto-injects "modelData" (and "index") for
+                    // an array-of-objects model, not a required property
+                    // named after the field.
+                    required property var modelData
+                    readonly property var groupData: modelData
+                    required property int index
+
+                    text: groupData.model
+                    selected: index === root.selectedGroupIndex
+                    hasCursor: root.cursorActive && index === root.selectedGroupIndex
+                    bordered: true
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    width: modelTabsRow.stretch
+                      ? Math.max(implicitWidth, modelTabsRow.stretchWidth)
+                      : Math.max(root.switchChipMinWidth, implicitWidth)
+                    verticalPadding: Style.spacing.controlPaddingY
+                    onClicked: {
+                      root.cursorActive = true
+                      root.selectProvider(groupData.items[0].index)
+                    }
+                    onHovered: function(isHovered) { if (isHovered) root.cursorActive = true }
+                  }
                 }
-                onHovered: function(isHovered) { if (isHovered) root.cursorActive = true }
+              }
+            }
+
+            // Only the profiles for the selected model — hidden entirely
+            // when that model has just the one.
+            Flickable {
+              id: profileFlick
+              visible: !!root.selectedGroup && root.selectedGroup.items.length > 1
+              width: parent.width
+              implicitHeight: profileRow.implicitHeight
+              clip: true
+              contentWidth: profileRow.width
+              contentHeight: profileRow.implicitHeight
+              flickableDirection: Flickable.HorizontalFlick
+              boundsBehavior: Flickable.StopAtBounds
+              interactive: profileRow.width > width
+              ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+              Row {
+                id: profileRow
+                spacing: Style.spacing.sm
+
+                readonly property int count: root.selectedGroup ? root.selectedGroup.items.length : 0
+                readonly property real stretchWidth: count > 0
+                  ? (profileFlick.width - spacing * (count - 1)) / count
+                  : 0
+                readonly property bool stretch: stretchWidth >= root.switchChipMinWidth
+
+                Repeater {
+                  model: root.selectedGroup ? root.selectedGroup.items : []
+
+                  ProfileButton {
+                    required property var modelData
+                    readonly property var itemData: modelData
+
+                    text: itemData.label
+                    selected: itemData.index === root.providerIndex
+                    hasCursor: root.cursorActive && itemData.index === root.providerIndex
+                    bordered: true
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    // Stretches to fill the row like the model tabs above;
+                    // past switchChipMinWidth it falls back to natural width
+                    // and the row scrolls rather than labels colliding.
+                    width: profileRow.stretch
+                      ? Math.max(implicitWidth, profileRow.stretchWidth)
+                      : Math.max(root.switchChipMinWidth, implicitWidth)
+                    verticalPadding: Style.spacing.controlPaddingY
+                    onClicked: {
+                      root.cursorActive = true
+                      root.selectProvider(itemData.index)
+                    }
+                    onHovered: function(isHovered) { if (isHovered) root.cursorActive = true }
+                  }
+                }
               }
             }
           }
@@ -941,6 +1080,100 @@ Panel {
           }
         }
       }
+    }
+  }
+
+  // Profile button: the shell's qs.Ui Button has no elide property and always
+  // lays its label out at full length, so long provider IDs spill past the
+  // border. Same kit — same fills, borders, cursor behavior — but the label
+  // stays clamped inside the border and elides when it doesn't fit.
+  component ProfileButton: BorderSurface {
+    id: profileBtn
+
+    property string text: ""
+    property bool selected: false
+    property bool hasCursor: false
+    property bool bordered: false
+    property color foreground: Color.foreground
+    property color accent: Color.accent
+    property color background: "transparent"
+    property string fontFamily: Style.font.family
+    property real fontSize: Style.font.body
+    property real verticalPadding: Style.spacing.controlPaddingY
+    readonly property real horizontalPadding: Style.spacing.controlPaddingX
+
+    signal clicked()
+    signal hovered(bool isHovered)
+
+    radius: Style.cornerRadius
+
+    readonly property bool hot: mouseArea.containsMouse || hasCursor
+    readonly property var _hoverBorderSpec: Border.controlSpec("hover-cursor", profileBtn.foreground, accent)
+    readonly property var _selectedBorderSpec: Border.controlSpec("selected", profileBtn.foreground, accent)
+    readonly property var _normalBorderSpec: Border.controlSpec("normal", profileBtn.foreground, accent)
+    readonly property var _borderSpec: hot      ? _hoverBorderSpec
+      : selected ? (Border.controlHasWidth("selected") ? _selectedBorderSpec
+                                                       : (bordered ? _normalBorderSpec : Border.none()))
+      : bordered ? _normalBorderSpec
+      : Border.none()
+    // Reserve the largest border any state can paint, so hover/selected
+    // doesn't shift neighbors by a pixel.
+    readonly property real _resL: Math.max(Border.left(_hoverBorderSpec),
+                                           Border.left(_selectedBorderSpec),
+                                           bordered ? Border.left(_normalBorderSpec) : 0)
+    readonly property real _resR: Math.max(Border.right(_hoverBorderSpec),
+                                           Border.right(_selectedBorderSpec),
+                                           bordered ? Border.right(_normalBorderSpec) : 0)
+    readonly property real _resT: Math.max(Border.top(_hoverBorderSpec),
+                                           Border.top(_selectedBorderSpec),
+                                           bordered ? Border.top(_normalBorderSpec) : 0)
+    readonly property real _resB: Math.max(Border.bottom(_hoverBorderSpec),
+                                           Border.bottom(_selectedBorderSpec),
+                                           bordered ? Border.bottom(_normalBorderSpec) : 0)
+
+    // implicitWidth stays the full, unelided label: the width above is a
+    // layout input and elide only affects what gets painted inside it.
+    implicitWidth: label.implicitWidth + horizontalPadding * 2 + _resL + _resR
+    implicitHeight: label.implicitHeight + verticalPadding * 2 + _resT + _resB
+
+    color: mouseArea.pressed ? Style.pressedFillFor(foreground, accent)
+      : hot                  ? Style.hoverFillFor(foreground, accent)
+      : selected             ? Style.selectedFillFor(foreground, accent)
+      : background
+    borderSpec: _borderSpec
+    Behavior on color { ColorAnimation { duration: 120 } }
+
+    Text {
+      id: label
+      text: profileBtn.text
+      color: profileBtn.selected ? Style.selectedStateColor(profileBtn.foreground, accent)
+                                 : profileBtn.foreground
+      font.family: profileBtn.fontFamily
+      font.pixelSize: profileBtn.fontSize
+      font.bold: profileBtn.selected
+      elide: Text.ElideRight
+      horizontalAlignment: Text.AlignHCenter
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: _resL + horizontalPadding
+      anchors.rightMargin: _resR + horizontalPadding
+    }
+
+    MouseArea {
+      id: mouseArea
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
+      onClicked: function(mouse) {
+        if (mouse.button === Qt.RightButton) return
+        profileBtn.clicked()
+      }
+    }
+
+    HoverHandler {
+      onHoveredChanged: profileBtn.hovered(hovered)
     }
   }
 
