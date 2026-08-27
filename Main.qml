@@ -280,7 +280,7 @@ Item {
   // installed the collector's own `shutil.which` check finds nothing, it
   // prints an empty summary immediately, and the packaged update proceeds
   // exactly as it would without any of this.
-  readonly property string clausonaCollectorPath: home + "/.config/omarchy/plugins/tomv.agents/collectors/omarchy-agent-usage-clausona"
+  readonly property string clausonaCollectorPath: pluginDir + "/collectors/omarchy-agent-usage-clausona"
   property var clausonaManagedTools: []
   property var clausonaProfileIds: []
   property string stagedUpdateKind: "normal"
