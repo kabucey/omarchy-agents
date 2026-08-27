@@ -268,6 +268,78 @@ Item {
     }
   }
 
+  // Clausona (github.com/larcane97/clausona) manages named Claude Code /
+  // Codex profiles outside the tools' single default config directory. Like
+  // OpenCode, its collector is not a system omarchy-agent-usage-* binary, so
+  // the clone ships its own. Unlike OpenCode, a clausona profile *replaces*
+  // the packaged claude/codex record rather than adding an unrelated one, so
+  // it runs before the packaged update (not alongside it, the way OpenCode
+  // does) and reports back which tools it handled — see clausonaCommand and
+  // applyClausonaSummary — so updateCommand can except them from the
+  // packaged run and avoid showing a profile twice. When clausona isn't
+  // installed the collector's own `shutil.which` check finds nothing, it
+  // prints an empty summary immediately, and the packaged update proceeds
+  // exactly as it would without any of this.
+  readonly property string clausonaCollectorPath: home + "/.config/omarchy/plugins/tomv.agents/collectors/omarchy-agent-usage-clausona"
+  property var clausonaManagedTools: []
+  property var clausonaProfileIds: []
+  property string stagedUpdateKind: "normal"
+  property var stagedUpdateAgentIds: null
+  // A process whose command can't even be spawned (missing/non-executable
+  // collector) never fires onExited — only runningChanged(false), with no
+  // stdout at all — so this flag makes sure the packaged update still runs
+  // exactly once per cycle instead of hanging forever behind a broken
+  // clausona collector. Confirmed by hand against Quickshell 0.3.1: for a
+  // process that does start, onStreamFinished fires, then onExited, then
+  // runningChanged(false) — so the exited path below always wins the race
+  // in the normal case, and the runningChanged path only fires the fallback.
+  property bool clausonaAdvancedThisCycle: false
+
+  function clausonaCommand(kind) {
+    var command = [root.clausonaCollectorPath]
+    if (kind === "force") command.push("--force")
+    if (kind === "limits") command.push("--limits-only")
+    return command
+  }
+
+  function applyClausonaSummary(output) {
+    var lines = String(output || "").trim().split("\n")
+    var last = lines.length > 0 ? lines[lines.length - 1] : ""
+    var summary = null
+    try { summary = JSON.parse(last) } catch (e) { summary = null }
+    // No parseable summary (a crashed or missing collector) leaves the last
+    // known managed tools/profiles in place rather than reverting to
+    // nothing, so one bad cycle doesn't flash a duplicate generic tab back
+    // into view.
+    if (!summary) return
+    clausonaManagedTools = Array.isArray(summary.managedTools) ? summary.managedTools : []
+    clausonaProfileIds = Array.isArray(summary.profileIds) ? summary.profileIds : []
+  }
+
+  function advanceFromClausona() {
+    if (clausonaAdvancedThisCycle) return
+    clausonaAdvancedThisCycle = true
+    updateProcess.command = root.updateCommand(root.stagedUpdateKind, root.stagedUpdateAgentIds)
+    updateProcess.running = true
+  }
+
+  Process {
+    id: clausonaProcess
+    running: false
+    onExited: root.advanceFromClausona()
+    onRunningChanged: if (!running) root.advanceFromClausona()
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyClausonaSummary(text)
+    }
+
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (text.trim() !== "") console.warn("agents/clausona", text.trim())
+    }
+  }
+
   function updateCommand(kind, agentIds) {
     var command = ["omarchy-agent-usage-update"]
     if (kind === "force") command.push("--force")
@@ -276,8 +348,19 @@ Item {
     for (var id in providers) {
       if (providers[id] && providers[id].enabled === false) command.push("--except", id)
     }
+    // A clausona profile already covers this tool with its own record(s);
+    // excepting it here keeps the merged claude/codex record from also
+    // showing up as a second, unlabeled tab.
+    for (var t = 0; t < clausonaManagedTools.length; t++) command.push("--except", clausonaManagedTools[t])
     if (agentIds) {
-      for (var i = 0; i < agentIds.length; i++) command.push(agentIds[i])
+      for (var i = 0; i < agentIds.length; i++) {
+        // Profile ids (claude-work, ...) aren't packaged collectors.
+        // omarchy-agent-usage-update treats an unrecognized positional as an
+        // inclusion filter matching nothing, which would skip every real
+        // agent instead of just the profile — so those retry on the
+        // clausona collector instead, never as a positional here.
+        if (clausonaProfileIds.indexOf(agentIds[i]) === -1) command.push(agentIds[i])
+      }
     }
     return command
   }
@@ -305,14 +388,20 @@ Item {
   }
 
   function runUpdate(kind, agentIds) {
-    if (updateProcess.running) {
+    if (updateProcess.running || clausonaProcess.running) {
       // Collapse queued requests to one full rerun; a forced refresh outranks
       // the cheaper kinds it might have been queued behind.
       if (kind === "force" || root.pendingUpdateKind === "") root.pendingUpdateKind = kind
       return
     }
-    updateProcess.command = updateCommand(kind, agentIds)
-    updateProcess.running = true
+    // Clausona runs first: updateCommand needs clausonaManagedTools to
+    // except a tool it just covered, so the packaged update can only start
+    // once clausonaProcess reports back (see advanceFromClausona).
+    root.stagedUpdateKind = kind
+    root.stagedUpdateAgentIds = agentIds || null
+    root.clausonaAdvancedThisCycle = false
+    clausonaProcess.command = clausonaCommand(kind)
+    clausonaProcess.running = true
     if (!opencodeProcess.running && (providerEnabled("opencode-go") || providerEnabled("opencode-zen"))) {
       opencodeProcess.command = opencodeCommand(kind)
       opencodeProcess.running = true

@@ -1,0 +1,156 @@
+#!/usr/bin/python3
+# omarchy:summary=Print one usage record per Clausona-managed Claude Code/Codex profile
+# omarchy:args=[--force] [--limits-only]
+# omarchy:hidden=true
+"""Collect per-profile usage for Clausona (github.com/larcane97/clausona).
+
+Clausona manages named Claude Code / Codex profiles outside each tool's
+single default config directory. When it's installed, this asks it which
+profiles exist (`clausona list --json`) and re-runs the packaged claude/codex
+collector once per profile with that profile's config directory, relabeling
+each record with the profile name (claude-work, codex-personal, ...).
+
+When clausona isn't installed, `shutil.which` finds nothing, the profile
+loop never runs, and the only output is an empty summary — the agents panel
+is untouched and keeps showing whatever the packaged claude/codex collectors
+already produce on their own.
+
+The final line of output is a summary object naming which tools clausona
+manages and which profile ids were collected. The panel uses it to except
+the packaged claude/codex records for those tools (so a profile isn't shown
+twice) and to keep profile ids out of omarchy-agent-usage-update's own
+agent-name filtering (which treats an unrecognized name as "run nothing").
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+COLLECTOR_ID = "clausona"
+TOOL_ENV_VAR = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
+SUBPROCESS_TIMEOUT_SECONDS = 60
+
+
+def usage_dir():
+  root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "omarchy" / "agents" / "usage"
+  root.mkdir(parents=True, exist_ok=True)
+  return root
+
+
+def write_usage_record(record_id, record):
+  path = usage_dir() / f"{record_id}.json"
+  handle_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{record_id}.", suffix=".tmp")
+  tmp = Path(tmp_name)
+  try:
+    os.fchmod(handle_fd, 0o600)
+    with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+      handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    tmp.replace(path)
+  except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+
+
+def list_profiles():
+  try:
+    result = subprocess.run(
+      ["clausona", "list", "--json"],
+      capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    )
+  except Exception as exc:
+    print(f"{COLLECTOR_ID}: clausona list failed ({exc})", file=sys.stderr)
+    return []
+  if result.returncode != 0 or not result.stdout.strip():
+    return []
+  try:
+    profiles = json.loads(result.stdout)
+  except Exception:
+    print(f"{COLLECTOR_ID}: clausona list printed invalid JSON", file=sys.stderr)
+    return []
+  return profiles if isinstance(profiles, list) else []
+
+
+def collect_profile(profile, flags):
+  """Run the packaged collector for one profile, relabeled to that profile.
+
+  Returns (record_id, record) on success, None if the profile is missing a
+  field this needs or the underlying collector failed.
+  """
+  tool = str(profile.get("tool") or "")
+  env_var = TOOL_ENV_VAR.get(tool)
+  config_dir = profile.get("configDir")
+  name = str(profile.get("name") or "")
+  if not env_var or not config_dir or not name:
+    return None
+
+  collector = shutil.which(f"omarchy-agent-usage-{tool}")
+  if not collector:
+    return None
+
+  env = dict(os.environ)
+  env[env_var] = str(config_dir)
+  try:
+    result = subprocess.run(
+      [collector, *flags],
+      capture_output=True, text=True, env=env, timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    )
+  except Exception as exc:
+    print(f"{COLLECTOR_ID}: {name} collector failed ({exc})", file=sys.stderr)
+    return None
+  if result.returncode != 0 or not result.stdout.strip():
+    print(f"{COLLECTOR_ID}: {name} collector failed", file=sys.stderr)
+    return None
+
+  try:
+    record = json.loads(result.stdout)
+  except Exception:
+    print(f"{COLLECTOR_ID}: {name} collector printed invalid JSON", file=sys.stderr)
+    return None
+
+  record_id = name.replace(":", "-")
+  record["id"] = record_id
+  record["name"] = name
+  return record_id, record
+
+
+def main():
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--force", action="store_true")
+  parser.add_argument("--limits-only", action="store_true")
+  args = parser.parse_args()
+
+  flags = []
+  if args.force:
+    flags.append("--force")
+  if args.limits_only:
+    flags.append("--limits-only")
+
+  managed_tools = set()
+  profile_ids = []
+
+  if shutil.which("clausona"):
+    for profile in list_profiles():
+      if str(profile.get("tool") or "") not in TOOL_ENV_VAR:
+        continue
+      collected = collect_profile(profile, flags)
+      if collected is None:
+        continue
+      record_id, record = collected
+      managed_tools.add(str(profile["tool"]))
+      profile_ids.append(record_id)
+      try:
+        write_usage_record(record_id, record)
+      except Exception as exc:
+        print(f"{COLLECTOR_ID}: could not write {record_id} usage record ({exc})", file=sys.stderr)
+      print(json.dumps(record, separators=(",", ":")))
+
+  print(json.dumps({"managedTools": sorted(managed_tools), "profileIds": sorted(profile_ids)}, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+  main()
