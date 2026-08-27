@@ -25,15 +25,128 @@ agent-name filtering (which treats an unrecognized name as "run nothing").
 import argparse
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 COLLECTOR_ID = "clausona"
 TOOL_ENV_VAR = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 SUBPROCESS_TIMEOUT_SECONDS = 60
+
+# omarchy-agent-usage-codex still launches `codex ... -a untrusted app-server`,
+# an approval-policy value current codex-cli builds reject outright (only
+# on-request/never remain), so its own rate-limit RPC call fails uniformly —
+# for a Clausona profile exactly the same as the default config directory.
+# Reimplementing just that RPC here, with the accepted `never` policy, is the
+# only way to get limits for a profile without patching the packaged,
+# pacman-owned collector every other tool also relies on.
+CODEX_AUTH_HELP = "Run `codex login` to authenticate."
+
+
+def codex_rpc_request(proc, request_id, method, params=None, timeout=8):
+  payload = {"id": request_id, "method": method, "params": params or {}}
+  proc.stdin.write(json.dumps(payload) + "\n")
+  proc.stdin.flush()
+  deadline = time.time() + timeout
+  while time.time() < deadline:
+    ready, _, _ = select.select([proc.stdout], [], [], 0.25)
+    if not ready:
+      continue
+    line = proc.stdout.readline()
+    if not line:
+      break
+    try:
+      message = json.loads(line)
+    except Exception:
+      continue
+    if message.get("id") == request_id:
+      return message
+  raise TimeoutError(method)
+
+
+def codex_limit_window(window):
+  if not isinstance(window, dict):
+    return None
+  used = window.get("usedPercent")
+  if used is None:
+    return None
+  mins = window.get("windowDurationMins")
+  try:
+    mins = float(mins) if mins is not None else None
+  except (TypeError, ValueError):
+    mins = None
+  if mins == 10080:
+    label = "Weekly (7-day)"
+  elif mins and mins % 60 == 0:
+    label = f"{int(mins // 60)}h window"
+  elif mins:
+    label = f"{int(mins)}m window"
+  else:
+    label = "Limit"
+  reset = window.get("resetsAt")
+  resets_at = ""
+  if reset:
+    try:
+      resets_at = datetime.fromtimestamp(float(reset), timezone.utc).isoformat()
+    except (TypeError, ValueError):
+      resets_at = ""
+  return {"label": label, "percent": float(used) / 100.0, "resetsAt": resets_at}
+
+
+def fetch_codex_limits(env):
+  result = {"limits": [], "tierLabel": "", "usageStatusText": "", "authHelpText": CODEX_AUTH_HELP}
+  codex = shutil.which("codex", path=env.get("PATH"))
+  if not codex:
+    result["usageStatusText"] = "Codex unavailable"
+    result["authHelpText"] = "codex not found in PATH"
+    return result
+
+  try:
+    proc = subprocess.Popen(
+      [codex, "-s", "read-only", "-a", "never", "app-server"],
+      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+      text=True, env=env,
+    )
+  except Exception as exc:
+    result["usageStatusText"] = "Codex unavailable"
+    result["authHelpText"] = str(exc)
+    return result
+
+  try:
+    codex_rpc_request(proc, 1, "initialize", {"clientInfo": {"name": "omarchy-agent-usage", "version": "1"}}, timeout=8)
+    proc.stdin.write(json.dumps({"method": "initialized", "params": {}}) + "\n")
+    proc.stdin.flush()
+    account_msg = codex_rpc_request(proc, 2, "account/read", timeout=4)
+    limits_msg = codex_rpc_request(proc, 3, "account/rateLimits/read", timeout=4)
+
+    account = (account_msg.get("result") or {}).get("account") or {}
+    limits = (limits_msg.get("result") or {}).get("rateLimits") or {}
+    plan = limits.get("planType") or account.get("planType") or account.get("type") or ""
+    result["tierLabel"] = str(plan) if plan else ""
+
+    for window in (limits.get("primary"), limits.get("secondary")):
+      entry = codex_limit_window(window)
+      if entry:
+        result["limits"].append(entry)
+  except Exception as exc:
+    result["usageStatusText"] = "Codex limits unavailable"
+    result["authHelpText"] = str(exc)
+  finally:
+    try:
+      proc.terminate()
+      proc.wait(timeout=1)
+    except Exception:
+      try:
+        proc.kill()
+      except Exception:
+        pass
+
+  return result
 
 
 def usage_dir():
@@ -111,6 +224,13 @@ def collect_profile(profile, flags):
   except Exception:
     print(f"{COLLECTOR_ID}: {name} collector printed invalid JSON", file=sys.stderr)
     return None
+
+  # The packaged codex collector's own rate-limit RPC call is broken against
+  # current codex-cli builds (see fetch_codex_limits) regardless of which
+  # config directory it's pointed at, so its usage/session numbers above are
+  # fine but limits/tierLabel/authHelpText need to be fetched again here.
+  if tool == "codex":
+    record.update(fetch_codex_limits(env))
 
   record_id = name.replace(":", "-")
   record["id"] = record_id
