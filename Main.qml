@@ -46,6 +46,15 @@ Item {
       var name = lines[i].trim()
       if (name.slice(-5) === ".json") ids.push(name.slice(0, -5))
     }
+    // A clausona profile replaces the packaged record for its tool (see
+    // clausonaManagedTools / updateCommand's --except). The packaged
+    // collector stops refreshing that record once clausona takes over, but
+    // an already-written claude.json/codex.json from before clausona was in
+    // use stays on disk untouched — without this filter it would keep
+    // showing up as a stale, unlabeled duplicate of the profile tabs.
+    if (clausonaManagedTools.length > 0) {
+      ids = ids.filter(function(id) { return clausonaManagedTools.indexOf(id) === -1 })
+    }
     ids.sort()
     // Same list, same objects: reassigning the model would tear down every
     // FileView just to build identical ones.
