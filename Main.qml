@@ -14,7 +14,10 @@ Item {
 
   readonly property string home: Quickshell.env("HOME") || ""
   readonly property string usageDir: (Quickshell.env("XDG_STATE_HOME") || home + "/.local/state") + "/omarchy/agents/usage"
-  readonly property string notificationHelperPath: home + "/.config/omarchy/plugins/tomv.agents/collectors/notify-limit"
+  // Matches manifest.json's "id" — this plugin's own bundled collectors live
+  // under its install directory, named for that id.
+  readonly property string pluginDir: home + "/.config/omarchy/plugins/tomv-clausona.agents"
+  readonly property string notificationHelperPath: pluginDir + "/collectors/notify-limit"
   readonly property string notificationSessionId: String(Quickshell.processId)
   property var notifiedLimitStates: ({})
 
@@ -237,7 +240,7 @@ Item {
   // update), so the clone ships its own and runs it alongside the built-in
   // update command. Both write into the same usage directory the panel
   // watches.
-  readonly property string opencodeCollectorPath: home + "/.config/omarchy/plugins/tomv.agents/collectors/omarchy-agent-usage-opencode"
+  readonly property string opencodeCollectorPath: pluginDir + "/collectors/omarchy-agent-usage-opencode"
 
   Timer {
     interval: root.refreshIntervalSec * 1000

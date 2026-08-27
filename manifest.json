@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "tomv.agents",
+  "id": "tomv-clausona.agents",
   "name": "My Agents",
   "version": "1.1.0",
-  "author": "OverStyleFR",
+  "author": "kabucey",
   "license": "MIT",
   "description": "Claude Code, Codex, Fireworks, and separate OpenCode Zen/Go usage, limits, and pace in a native Omarchy bar panel.",
   "kinds": [
